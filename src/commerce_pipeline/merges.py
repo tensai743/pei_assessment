@@ -23,6 +23,8 @@ The pipeline never overwrites a bronze/silver table wholesale. Instead:
 
 from pyspark.sql import DataFrame, SparkSession
 from pyspark.sql import functions as F
+from pyspark.sql.types import StructType
+from pyspark.sql.window import Window
 
 from commerce_pipeline.config import MERGE_KEY_COLUMN, QUARANTINE_KEY_COLUMN
 
@@ -70,6 +72,27 @@ def add_merge_key(df: DataFrame, key: str) -> DataFrame:
     ]
     digest = F.concat(F.lit("_rescued_"), _digest_expr(df, content_cols))
     return df.withColumn(MERGE_KEY_COLUMN, F.coalesce(F.col(key).cast("string"), digest))
+
+
+def dedupe_latest_by_key(df: DataFrame, key: str,
+                         order_by: str = "_ingested_at") -> DataFrame:
+    """Collapse an append-only bronze dataset to the LATEST row per key.
+
+    Bronze is the immutable landing zone and may legitimately hold several
+    copies of the same business row (a re-uploaded file, the same product
+    listed per state). Silver calls this first so every later step (rules,
+    SCD2, fact MERGE) sees exactly one row per key: the copy with the newest
+    ``_ingested_at`` (a content-hash tiebreak keeps the pick deterministic
+    when timestamps tie). The helper ``_merge_key`` column is dropped again.
+    """
+    keyed = add_merge_key(df, key)
+    tiebreak_cols = [c for c in df.columns if c not in _INGEST_METADATA_COLUMNS]
+    window = (
+        Window.partitionBy(MERGE_KEY_COLUMN)
+        .orderBy(F.col(order_by).desc(), _digest_expr(df, tiebreak_cols).desc())
+    )
+    ranked = keyed.withColumn("_dedupe_rank", F.row_number().over(window))
+    return ranked.where(F.col("_dedupe_rank") == 1).drop("_dedupe_rank", MERGE_KEY_COLUMN)
 
 
 def add_quarantine_key(df: DataFrame) -> DataFrame:
@@ -144,6 +167,49 @@ def sync_columns(spark: SparkSession, table: str, source_df: DataFrame) -> list:
             )
             added.append(field.name)
     return added
+
+
+def _create_empty_table(spark: SparkSession, table: str, schema: StructType,
+                        partition_by: str = None) -> None:
+    """CREATE an empty (managed Delta) table from a plain schema - no data
+    written, unlike ``_create_table`` which materialises its df. This is
+    what a streaming sink needs: the Auto Loader query then appends into
+    the pre-created table (and can be partitioned from the start)."""
+    cols = ", ".join(f"`{f.name}` {f.dataType.simpleString()}" for f in schema.fields)
+    partition = f" PARTITIONED BY (`{partition_by}`)" if partition_by else ""
+    spark.sql(f"CREATE TABLE {table} ({cols}){partition}")
+
+
+def ensure_table_from_schema(spark: SparkSession, table: str, schema: StructType,
+                             partition_by: str = None, required_cols: list = None) -> str:
+    """``ensure_table`` for streaming targets: create the table EMPTY from a
+    schema instead of writing a batch DataFrame.
+
+    Recreates (DROP + CREATE empty) a table that lacks required columns or
+    the requested partitioning. The caller must clear the Auto Loader
+    checkpoint when a table is (re)created, or files it already processed
+    will never land in the fresh table.
+
+    Returns 'created' | 'recreated' | 'exists'.
+    """
+    if not table_exists(spark, table):
+        _create_empty_table(spark, table, schema, partition_by)
+        return "created"
+
+    columns = set(table_columns(spark, table))
+    missing = [c for c in (required_cols or []) if c not in columns]
+    if partition_by and partition_by not in columns:
+        missing.append(partition_by)
+    if partition_by:
+        detail = spark.sql(f"DESCRIBE DETAIL {table}").collect()[0]
+        if not list(detail["partitionColumns"]):
+            missing.append(partition_by)
+
+    if missing:
+        spark.sql(f"DROP TABLE IF EXISTS {table}")
+        _create_empty_table(spark, table, schema, partition_by)
+        return "recreated"
+    return "exists"
 
 
 def merge_upsert(spark: SparkSession, target_table: str, source_df: DataFrame,

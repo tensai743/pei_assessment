@@ -27,9 +27,10 @@ def enforce_schema(df: DataFrame, schema: StructType, passthrough: tuple = ()) -
     - Fails fast if an expected column is entirely missing (structural drift).
     - Casts each column to the declared type with try_cast; values that cannot
       be cast become NULL and are caught downstream by not-null rules.
-    - ``passthrough`` names optional context columns (e.g. _merge_key,
-      _rescued_data) that ride along when present, so quarantined rows keep
-      their bronze lineage context without being part of the data contract.
+    - ``passthrough`` names optional context columns (e.g. _rescued_data,
+      _source_file, _ingested_at) that ride along when present, so
+      quarantined rows keep their bronze lineage context without being part
+      of the data contract.
     """
     missing = [f.name for f in schema.fields if f.name not in df.columns]
     if missing:

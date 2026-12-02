@@ -1,11 +1,12 @@
 """Unit tests for the bronze layer."""
 
-from commerce_pipeline.bronze import (
-    add_ingestion_metadata,
-    sanitize_column_name,
-    sanitize_column_names,
+from commerce_pipeline.bronze import sanitize_column_name, sanitize_column_names
+from commerce_pipeline.config import (
+    CHECKPOINT_DIRS,
+    SCHEMA_LOCATION_DIRS,
+    SOURCE_FILES,
+    VOLUME_PATH,
 )
-from commerce_pipeline.config import SOURCE_FILES
 
 
 def test_sanitize_column_name_normalises_source_headers():
@@ -20,20 +21,23 @@ def test_sanitize_column_names_renames_all_columns(spark):
     assert sanitize_column_names(df).columns == ["customer_id", "order_date"]
 
 
-def test_add_ingestion_metadata_tags_source_and_time(spark):
-    df = spark.createDataFrame([("a", 1)], ["value", "n"])
-    tagged = add_ingestion_metadata(df, "orders")
-
-    assert "_source_file" in tagged.columns and "_ingested_at" in tagged.columns
-    row = tagged.collect()[0]
-    assert row["_source_file"] == SOURCE_FILES["orders"]["path"]
-    assert row["_ingested_at"] is not None
-    # original columns untouched
-    assert tagged.columns[:2] == ["value", "n"]
-
-
 def test_all_sources_are_configured():
+    """Every source points at the shared volume directory with its own file
+    glob, so Auto Loader picks up new per-source files incrementally."""
     assert set(SOURCE_FILES.keys()) == {"orders", "products", "customers"}
     for name, cfg in SOURCE_FILES.items():
-        assert cfg["path"], f"{name} missing path"
+        assert cfg["path"] == VOLUME_PATH, f"{name} must read the volume dir"
+        assert cfg["glob"], f"{name} missing pathGlobFilter glob"
         assert cfg["format"], f"{name} missing format"
+        assert isinstance(cfg["options"], dict)
+
+
+def test_autoloader_checkpoints_live_outside_the_source_volume():
+    """Checkpoints and inferred schemas must sit outside the ingested
+    directory (Auto Loader would otherwise ingest its own bookkeeping),
+    and schema locations must not collide with checkpoint dirs."""
+    assert set(CHECKPOINT_DIRS) == set(SOURCE_FILES)
+    for name in SOURCE_FILES:
+        checkpoint = CHECKPOINT_DIRS[name]
+        assert not checkpoint.startswith(VOLUME_PATH + "/")
+        assert SCHEMA_LOCATION_DIRS[name] != checkpoint

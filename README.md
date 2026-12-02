@@ -8,13 +8,15 @@ pytest coverage, run monitoring and email alerting.
 ## Architecture
 
 ```
-/Volumes/pei/pei_staging/pei_volume          (source files)
+/Volumes/pei/pei_staging/pei_volume          (source files, incremental arrivals)
         │
-        ▼  bronze.py   — read_files + rescued data, idempotent MERGE upserts,
-                        schema evolution (ALTER ADD), partitioned by order date
-pei.bronze.raw_{orders,products,customers}
+        ▼  bronze.py   — Auto Loader (cloudFiles) streaming append, exactly-once
+                        per file (checkpoint), rescued data, schema evolution
+                        (ALTER ADD), raw_orders partitioned by order date
+pei.bronze.raw_{orders,products,customers}   (append-only source of truth)
         │
-        ▼  silver.py   — schema enforcement, cleansing, enrichment, rules,
+        ▼  silver.py   — dedupe (latest row per business key), schema
+                        enforcement, cleansing, enrichment, rules,
                         SCD Type 2 dimensions, idempotent fact/quarantine MERGEs
 pei.silver.dim_customers / dim_products / fact_orders
 pei.silver.quarantine_{customers,products,orders}   (bad rows, tagged + rescue context)
@@ -36,10 +38,11 @@ source volume.
 
 ```
 src/commerce_pipeline/
-  config.py    — all table/view names, source paths, parameterization
-  bronze.py    — incremental raw ingestion (read_files, rescued data, MERGE)
+  config.py    — all table/view names, source paths + per-source cloudFiles
+                  options, checkpoint/schema-evolution volume paths
+  bronze.py    — Auto Loader streaming ingestion (append-only bronze)
   merges.py    — idempotent write utilities: ensure_table, sync_columns,
-                 merge_upsert, merge/quarantine content-hash keys
+                  dedupe_latest_by_key, merge_upsert, content-hash keys
   scd2.py      — SCD Type 2 dimension logic (pure diff + catalog apply)
   silver.py    — schema enforcement, cleansing, enrichment, constraints
   gold.py      — profit aggregate + 4 SQL reporting views
@@ -51,8 +54,8 @@ tests/
   test_silver.py       — cleansing, enrichment, constraints, quarantine
   test_gold.py         — aggregation semantics
   test_quality.py      — schema + rule engine
-  test_incremental.py  — merge keys, SCD2 change detection, rescued-data
-                         propagation, idempotency contracts
+  test_incremental.py  — dedupe_latest_by_key, SCD2 change detection,
+                          rescued-data propagation, idempotency contracts
 notebooks/
   run_pipeline.ipynb  — bronze → silver → gold → monitoring, end to end
   run_tests.ipynb     — installs pytest and runs the suite on the cluster
@@ -87,16 +90,25 @@ export PIPELINE_MONITORING_SCHEMA=monitoring   # default
 
 ## Data quality & monitoring
 
-* Bronze ingests JSON/CSV with `read_files` + `rescuedDataColumn` and pinned
-  `schemaHints`: values that violate the hinted types land in `_rescued_data`
-  (NULL in the column, original value preserved) instead of being dropped or
-  retyping the column. Excel has no native rescue; its dirty values surface as
-  NULLs and are caught by silver rules.
-* Every bronze/silver write is an **idempotent MERGE upsert** on the business
-  key (`row_id` / `product_id` / `customer_id`, with a content-hash fallback
-  for rows whose key is unparseable) — re-running on the same sources is a
-  no-op row-wise; never a full-table overwrite. Source duplicates of the same
-  business key (e.g. one product listed per state) collapse to one row.
+* **Bronze is an append-only Auto Loader landing zone.** Every run is a
+  `cloudFiles` stream with `Trigger.AvailableNow`: only files that are new
+  since the last run are processed, exactly once (Auto Loader checkpoint in
+  `pei_staging/bronze_checkpoints`), and their rows are **appended** —
+  nothing in bronze is ever updated, deduplicated or overwritten. A
+  corrected re-upload simply appends a newer copy; silver collapses
+  duplicate business keys to the latest row (`_ingested_at`, deterministic
+  content-hash tiebreak). Re-running on unchanged sources lands zero rows.
+* Bronze ingests JSON/CSV with pinned `schemaHints` + `rescuedDataColumn`:
+  values that violate the hinted types land in `_rescued_data` (NULL in the
+  column, original value preserved) instead of being dropped or retyping
+  the column. Excel has no native rescue; its dirty values surface as NULLs
+  and are caught by silver rules. Every bronze row carries lineage context
+  — `_source_file` (Auto Loader file metadata), `_ingested_at`,
+  `_rescued_data` — propagated into silver and quarantine rows.
+* **Silver writes are idempotent MERGEs** on the business key (`row_id` /
+  `product_id` / `customer_id`, with a content-hash fallback for rows whose
+  key is unparseable) — re-running on the same sources is a no-op row-wise;
+  never a full-table overwrite.
 * **Schema evolution**: new source columns are appended via
   `ALTER TABLE ADD COLUMN` (add-only, existing data never rewritten). Tables
   missing required columns (e.g. the SCD2 bookkeeping columns after an

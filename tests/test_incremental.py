@@ -1,9 +1,9 @@
 """Unit tests for the incremental / idempotent ingestion behaviours.
 
-Covers the pure functions behind the bronze v2 MERGE ingestion, the SCD2
-dimension logic, the quarantine content-hash key, and the propagation of
-bronze rescued-data context into silver quarantine rows. Everything runs
-on plain local DataFrames (no catalog tables needed).
+Covers silver's latest-per-key dedupe of the append-only bronze landing
+zone, the SCD2 dimension logic, the quarantine content-hash key, and the
+propagation of bronze rescued-data context into silver quarantine rows.
+Everything runs on plain local DataFrames (no catalog tables needed).
 """
 
 from pyspark.sql import functions as F
@@ -12,7 +12,10 @@ from pyspark.sql.types import (
 )
 
 from commerce_pipeline.config import BRONZE_KEYS, RESCUED_DATA_COLUMN, SOURCE_FILES
-from commerce_pipeline.merges import MERGE_KEY_COLUMN, QUARANTINE_KEY_COLUMN, add_merge_key, add_quarantine_key
+from commerce_pipeline.merges import (
+    MERGE_KEY_COLUMN, QUARANTINE_KEY_COLUMN, add_merge_key, add_quarantine_key,
+    dedupe_latest_by_key,
+)
 from commerce_pipeline.quality import VIOLATION_COL
 from commerce_pipeline.scd2 import compute_scd2_changes
 from commerce_pipeline.silver import (
@@ -24,8 +27,10 @@ TRACKED = ["customer_id", "customer_name", "city"]
 
 
 # ---------------------------------------------------------------------------
-# add_merge_key (idempotent bronze MERGE key)
+# add_merge_key (dedupe key: business key with content-hash fallback)
 # ---------------------------------------------------------------------------
+#
+# dedupe_latest_by_key (silver collapse of append-only bronze history)
 
 
 def test_add_merge_key_uses_business_key_when_present(spark):
@@ -49,6 +54,50 @@ def test_add_merge_key_falls_back_to_content_hash(spark):
     assert rows[0][MERGE_KEY_COLUMN] != rows[2][MERGE_KEY_COLUMN]
     # rescued fallback keys are recognisable
     assert all(r[MERGE_KEY_COLUMN].startswith("_rescued_") for r in rows)
+
+
+def _with_ingested_at(df, ts):
+    return df.withColumn("_ingested_at", F.lit(ts).cast("timestamp"))
+
+
+def test_dedupe_latest_by_key_keeps_newest_copy(spark):
+    df = spark.createDataFrame(
+        [("C1", "Old Name"), ("C1", "New Name")],
+        ["customer_id", "customer_name"],
+    )
+    old = _with_ingested_at(df.where(F.col("customer_name") == "Old Name"), "2026-01-01")
+    new = _with_ingested_at(df.where(F.col("customer_name") == "New Name"), "2026-02-01")
+
+    out = dedupe_latest_by_key(old.unionByName(new), "customer_id")
+    assert out.count() == 1
+    assert out.collect()[0]["customer_name"] == "New Name"
+    assert MERGE_KEY_COLUMN not in out.columns  # helper column dropped again
+
+
+def test_dedupe_latest_by_key_collapses_identical_keyless_rows(spark):
+    schema = StructType([StructField("customer_id", StringType(), True),
+                         StructField("customer_name", StringType(), True)])
+    df = spark.createDataFrame(
+        [(None, "same"), (None, "same"), (None, "other")], schema)
+    out = dedupe_latest_by_key(_with_ingested_at(df, "2026-01-01"), "customer_id")
+    # identical keyless rows collapse to one; different content survives
+    assert out.count() == 2
+    assert {r["customer_name"] for r in out.collect()} == {"same", "other"}
+
+
+def test_dedupe_latest_by_key_tiebreak_is_deterministic(spark):
+    df = spark.createDataFrame(
+        [("C1", "first"), ("C1", "second")],
+        ["customer_id", "customer_name"],
+    )
+    deduped = dedupe_latest_by_key(_with_ingested_at(df, "2026-01-01"), "customer_id")
+    assert deduped.count() == 1  # tied timestamps still yield exactly one row
+    picks = {
+        dedupe_latest_by_key(_with_ingested_at(df, "2026-01-01"), "customer_id")
+        .collect()[0]["customer_name"]
+        for _ in range(3)
+    }
+    assert len(picks) == 1  # and the pick is stable across repeated runs
 
 
 # ---------------------------------------------------------------------------

@@ -22,22 +22,27 @@ from pyspark.sql.types import (
 )
 
 from commerce_pipeline.config import (
+    BRONZE_KEYS,
     BRONZE_PARTITION_COLUMNS,
     BRONZE_TABLES,
-    MERGE_KEY_COLUMN,
     ORDER_DATE_FORMAT,
     QUARANTINE_KEY_COLUMN,
     QUARANTINE_TABLES,
     RESCUED_DATA_COLUMN,
     SILVER_TABLES,
 )
-from commerce_pipeline.merges import add_quarantine_key, ensure_table, merge_upsert
+from commerce_pipeline.merges import (
+    add_quarantine_key,
+    dedupe_latest_by_key,
+    ensure_table,
+    merge_upsert,
+)
 from commerce_pipeline.quality import SchemaError, apply_rules, enforce_schema
 from commerce_pipeline.scd2 import SCD_IS_CURRENT, apply_scd2
 
-# Bronze context columns that ride along to silver quarantine rows (merge key
-# for idempotency, rescued-data payload from bronze ingestion).
-CONTEXT_COLUMNS = (MERGE_KEY_COLUMN, RESCUED_DATA_COLUMN)
+# Bronze context columns that ride along to silver quarantine rows (the
+# rescued-data payload plus file lineage from bronze ingestion).
+CONTEXT_COLUMNS = (RESCUED_DATA_COLUMN, "_source_file", "_ingested_at")
 
 # ---------------------------------------------------------------------------
 # Explicit schemas (schema enforcement / drift detection)
@@ -312,18 +317,20 @@ def _persist_quarantine(spark: SparkSession, quarantine_table: str,
     keyed = add_quarantine_key(quarantined)
     ensure_table(spark, quarantine_table, keyed,
                 required_cols=[QUARANTINE_KEY_COLUMN])
-    merge_upsert(spark, quarantine_table, keyed)
+    merge_upsert(spark, quarantine_table, keyed, on=QUARANTINE_KEY_COLUMN)
 
 
 def run_silver(spark: SparkSession, since: str = None) -> dict:
     """Build and persist the silver layer from the bronze tables.
 
+    - every bronze dataset is first collapsed to the LATEST row per
+      business key (bronze is an append-only landing zone)
     - dimensions are merged as SCD Type 2 (history preserved, unchanged
       rows untouched - idempotent)
     - the fact is an idempotent MERGE upsert on row_id, partitioned by
       order_date
     - quarantines are idempotent content-hash MERGEs carrying the bronze
-      rescue context (_rescued_data / _merge_key)
+      rescue context (_rescued_data / _source_file)
 
     ``since`` (a DATE string such as '2016-01-01') restricts order
     processing to orders from that date on - a targeted backfill thanks to
@@ -331,7 +338,10 @@ def run_silver(spark: SparkSession, since: str = None) -> dict:
     """
     results = {}
 
-    customers = build_dim_customers(spark.table(BRONZE_TABLES["customers"]))
+    customers = build_dim_customers(
+        dedupe_latest_by_key(spark.table(BRONZE_TABLES["customers"]),
+                             BRONZE_KEYS["customers"])
+    )
     results["customers"] = {
         **customers["stats"],
         "scd": apply_scd2(
@@ -341,7 +351,10 @@ def run_silver(spark: SparkSession, since: str = None) -> dict:
     }
     _persist_quarantine(spark, QUARANTINE_TABLES["customers"], customers["quarantined"])
 
-    products = build_dim_products(spark.table(BRONZE_TABLES["products"]))
+    products = build_dim_products(
+        dedupe_latest_by_key(spark.table(BRONZE_TABLES["products"]),
+                             BRONZE_KEYS["products"])
+    )
     results["products"] = {
         **products["stats"],
         "scd": apply_scd2(
@@ -351,7 +364,9 @@ def run_silver(spark: SparkSession, since: str = None) -> dict:
     }
     _persist_quarantine(spark, QUARANTINE_TABLES["products"], products["quarantined"])
 
-    raw_orders = spark.table(BRONZE_TABLES["orders"])
+    raw_orders = dedupe_latest_by_key(
+        spark.table(BRONZE_TABLES["orders"]), BRONZE_KEYS["orders"]
+    )
     if since:
         raw_orders = raw_orders.where(
             F.col(BRONZE_PARTITION_COLUMNS["orders"]) >= F.lit(since).cast("date")
