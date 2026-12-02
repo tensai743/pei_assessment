@@ -42,11 +42,16 @@ SOURCE_FILES = {
         "path": f"{VOLUME_PATH}/Orders.json",
         "format": "json",
         "options": {"multiLine": "true"},
+        # Pin key/numeric types so a dirty value is captured by the rescued
+        # data column (NULL + rescue payload) instead of retyping the whole
+        # column to string.
+        "schema_hints": "`Row ID` INT, `Price` DOUBLE, `Quantity` INT, `Discount` DOUBLE, `Profit` DOUBLE",
     },
     "products": {
         "path": f"{VOLUME_PATH}/Products.csv",
         "format": "csv",
         "options": {"header": "true"},
+        "schema_hints": "`Price per product` DOUBLE",
     },
     "customers": {
         "path": f"{VOLUME_PATH}/Customer.xlsx",
@@ -54,6 +59,30 @@ SOURCE_FILES = {
         "options": {"headerRows": "1"},
     },
 }
+
+# --- Incremental ingestion (bronze v2) ---------------------------------------
+
+RESCUED_DATA_COLUMN = "_rescued_data"
+MERGE_KEY_COLUMN = "_merge_key"
+QUARANTINE_KEY_COLUMN = "_quarantine_key"
+
+# Business key per source: used for the idempotent bronze MERGE. Rows whose
+# key is unparseable fall back to a content hash (see merges.add_merge_key).
+BRONZE_KEYS = {
+    "orders": "row_id",
+    "products": "product_id",
+    "customers": "customer_id",
+}
+
+# Partitioning: raw_orders is partitioned by the parsed order date so
+# backfills can target a date range; products/customers are small snapshots.
+BRONZE_PARTITION_COLUMNS = {"orders": "_order_date"}
+
+# Date format used by the order/ship date source strings (dd/M/yyyy).
+ORDER_DATE_FORMAT = "d/M/yyyy"
+
+# Silver: SCD Type 2 dimension bookkeeping columns.
+SCD_COLUMNS = ["scd_valid_from", "scd_valid_to", "scd_is_current"]
 
 # --- Bronze (raw, as-landed) ------------------------------------------------
 BRONZE_TABLES = {

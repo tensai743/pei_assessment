@@ -21,22 +21,26 @@ class SchemaError(Exception):
     """Raised when an incoming dataset is missing required columns."""
 
 
-def enforce_schema(df: DataFrame, schema: StructType) -> DataFrame:
+def enforce_schema(df: DataFrame, schema: StructType, passthrough: tuple = ()) -> DataFrame:
     """Enforce an explicit schema on *df*.
 
     - Fails fast if an expected column is entirely missing (structural drift).
     - Casts each column to the declared type with try_cast; values that cannot
       be cast become NULL and are caught downstream by not-null rules.
+    - ``passthrough`` names optional context columns (e.g. _merge_key,
+      _rescued_data) that ride along when present, so quarantined rows keep
+      their bronze lineage context without being part of the data contract.
     """
     missing = [f.name for f in schema.fields if f.name not in df.columns]
     if missing:
         raise SchemaError(f"Missing expected column(s): {missing}")
-    return df.select(
-        *[
-            F.expr(f"try_cast(`{f.name}` AS {f.dataType.simpleString()}) AS `{f.name}`")
-            for f in schema.fields
-        ]
-    )
+    declared = {f.name for f in schema.fields}
+    selects = [
+        F.expr(f"try_cast(`{f.name}` AS {f.dataType.simpleString()}) AS `{f.name}`")
+        for f in schema.fields
+    ]
+    selects += [F.col(c) for c in passthrough if c in df.columns and c not in declared]
+    return df.select(*selects)
 
 
 def apply_rules(df: DataFrame, rules: list) -> tuple:
